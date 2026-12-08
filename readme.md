@@ -61,12 +61,18 @@ Format and partition disks and mount them using fstab.
   `sudo parted /dev/sdd --script mkpart primary ext4 0% 100%`<br>
   `sudo parted /dev/sde --script mkpart primary ext4 0% 100%`<br>
 * **Format** the partitions and label them.<br>
-  `sudo mkfs.ext4 /dev/sdb1 -L disk_1`<br>
-  `sudo mkfs.ext4 /dev/sdc1 -L disk_2`<br>
-  `sudo mkfs.ext4 /dev/sdd1 -L disk_3`<br>
-  `sudo mkfs.ext4 /dev/sde1 -L parity`<br>
+  `sudo mkfs.ext4 -m 0 /dev/sdb1 -L disk_1`<br>
+  `sudo mkfs.ext4 -m 0 /dev/sdc1 -L disk_2`<br>
+  `sudo mkfs.ext4 -m 0 /dev/sdd1 -L disk_3`<br>
+  `sudo mkfs.ext4 -m 0 -T largefile4 /dev/sde1 -L parity`<br>
 * Create **directories** where drives will be mounted.<br>
-  `sudo mkdir -p /mnt/disk_1 /mnt/disk_2 /mnt/disk_3 /mnt/parity`
+  `sudo mkdir -p /mnt/disk_{1..3} /mnt/parity /mnt/pool`
+* Make these directories **immutable**, preventing writes on to the system drive
+  in case of a mount failure<br>
+  `sudo chattr +i /mnt/disk_{1..3} /mnt/parity /mnt/pool`<br>
+  To check if the flag is there:<br>
+  `sudo sh -c 'd=$(mktemp -d); mount --bind / "$d"; lsattr -d "$d"/mnt/* | sed "s|$d||"; umount "$d"; rmdir "$d"'`
+
 * Edit **fstab** to mount drives at boot.<br>
   ![fstab-pic](https://i.imgur.com/mj8aPUB.png)
   To make things easier, here’s **a script that generates the fstab entries**.<br>
@@ -82,16 +88,17 @@ Format and partition disks and mount them using fstab.
   echo "# ======================================================"
   echo
 
-  # Loop over all partitions
-  lsblk -ln -o NAME,UUID,FSTYPE,SIZE,PKNAME,LABEL | while read name uuid fstype size pkname label; do
+  lsblk -P -o NAME,UUID,FSTYPE,SIZE,PKNAME,LABEL | while IFS= read -r line; do
+      eval "$line"
 
-      [[ -n "$pkname" ]] || continue
-      [[ -z "$uuid" || "$fstype" =~ ^(swap|zram|iso9660)$ ]] && continue
+      [[ -n "$PKNAME" ]] || continue
+      [[ -z "$UUID" || "$FSTYPE" =~ ^(swap|zram|iso9660)$ ]] && continue
 
-      serial=$(lsblk -dn -o SERIAL /dev/$pkname 2>/dev/null)
-      label=${label:-no-label}
-      echo "# $name ($size, label: $label, SN: ${serial:-unknown})"
-      echo "UUID=$uuid /mnt/$label $fstype defaults,nofail,errors=remount-ro 0 2"
+      serial=$(lsblk -dn -o SERIAL "/dev/$PKNAME" 2>/dev/null)
+      label=$(printf '%b' "${LABEL:-no-label}")   # turn \x20 etc. back into characters
+      mnt=${label// /\\040}                       # fstab wants \040 for a space
+      echo "# $NAME ($SIZE, label: $label, SN: ${serial:-unknown})"
+      echo "UUID=$UUID /mnt/$mnt $FSTYPE defaults,nofail,errors=remount-ro 0 2"
       echo
   done
 
@@ -99,7 +106,7 @@ Format and partition disks and mount them using fstab.
   echo "# MergerFS pool combining the disks"
   echo "# ======================================================"
   echo
-  echo "# /mnt/disk_* /mnt/pool fuse.mergerfs defaults,category.create=pfrd,func.getattr=newest,minfreespace=20G,fsname=mergerfs 0 0"
+  echo "# /mnt/disk_* /mnt/pool fuse.mergerfs defaults,nofail,category.create=pfrd,func.getattr=newest,fsname=mergerfs 0 0"
   ```
 
   </details>
@@ -144,9 +151,14 @@ Merges disks of various sizes in to **one combined pool**.
 * **Install** mergerfs.
 * Create a directory for the **final mount point**.<br>
   `sudo mkdir /mnt/pool`<br>
+* Make that directory **immutable**, preventing writes if nothing is mounted.<br>
+  Do not run this command if something is mounted there.<br>
+  `sudo chattr +i /mnt/pool`<br>
+  To check if the flag is there:<br>
+  `sudo sh -c 'd=$(mktemp -d); mount --bind / "$d"; lsattr -d "$d"/mnt/* | sed "s|$d||"; umount "$d"; rmdir "$d"'`
 * **edit the fstab**, add mergerfs mount definition.<br>
   ```
-  /mnt/disk_* /mnt/pool fuse.mergerfs defaults,category.create=pfrd,func.getattr=newest,minfreespace=20G,fsname=mergerfs 0 0
+  /mnt/disk_* /mnt/pool fuse.mergerfs defaults,nofail,category.create=pfrd,func.getattr=newest,fsname=mergerfs 0 0
   ```
   <details>
   <summary><i>The fstab definition options explained</i></summary>
@@ -158,11 +170,9 @@ Merges disks of various sizes in to **one combined pool**.
   * `defaults` - bunch of default fstab mount options
   * `category.create=pfrd` - sets create policy to a random distribution,
     but the available free space affects the odds.
-  * `func.getattr=newest` - if situation happens where there are two versions
-    of the same file on different disks, this defines which version
-    to pick - newest, it's recommended.
-  * `minfreespace=20G` - disks that have less than 20GB will not be picked
-    to store new files, saves the space for metadata and whatnot.
+  * `func.getattr=newest` - since the same folder can exist on several disks
+    this func makes stat checks all branches and reports the newest modification
+    time of a directory, so media servers spot new files
   * `fsname=mergerfs` - just defines what name to show in info/disk utilities
   * `0 0` - the first zero is some legacy backup dump, and second is about fsck
     at boot. Since mergerfs is union filesystem no fsck for it.
@@ -175,7 +185,13 @@ Merges disks of various sizes in to **one combined pool**.
   in this setup.
 
   </details>
-
+* Make sure **mergerfs mounts only after all other drives** are mounted:
+  * `sudo systemctl daemon-reload` - reloads info from fstab
+  * `sudo systemctl edit mnt-pool.mount` - creates an override file
+  * ```
+    [Unit]
+    RequiresMountsFor=/mnt/disk_1 /mnt/disk_2 /mnt/disk_3
+    ```
 * Mount it, or reboot.<br>
   `sudo mount /mnt/pool`
 * **Take ownership** of the new mount `sudo chown -R $USER:$USER /mnt/pool`
@@ -195,7 +211,7 @@ Two types
 
   * **Path Preserving** - The top directory anchors everything to a specific
     drive. Side effect is that if a disk gets full the new write in to
-    that directory fails. You you can also use one of the less strict
+    that directory fails. You can also use one of the less strict
     path preserving polices, the ones starting with `msp...` that will
     start putting stuff to another drive instead of failing.
   * **Not Path Preserving** - Data go to a disk with the most free space,
@@ -211,16 +227,15 @@ MergerFS offers fine control and one can have different policy
 for directories and for files. 
 
 ```
-/mnt/disk_* /mnt/pool fuse.mergerfs defaults,func.create=msppfrd,func.mkdir=pfrd,func.getattr=newest,minfreespace=20G,fsname=mergerfs 0 0
+/mnt/disk_* /mnt/pool fuse.mergerfs defaults,nofail,func.create=msppfrd,func.mkdir=pfrd,func.getattr=newest,fsname=mergerfs 0 0
 ```
 
 * `func.create=msppfrd` - path preserving for files
 * `func.mkdir=pfrd` - directories are spread randomly
 
 Kinda like the idea of having stuff grouped by a directory, but not all the way
-to the top, just the parent directory. Meaning that files that are together
-in the same directory end up on the same disk, but directories themselves
-are spread around.<br>
+to the top. Meaning that files that are together in the same directory
+end up on the same disk, but directories themselves are spread around.<br>
 Feels like this makes the best use of the aspect of mergerfs where you
 get to keep the data on surviving drives after a failure.<br>
 But it kinda depends on the type of data you have.
@@ -234,6 +249,11 @@ But it kinda depends on the type of data you have.
     be worse than having at least some of them because they were
     spread across drives.
 
+btw, using this I noticed that only the very last subdirectory in a tree 
+has its files together on one disk.
+If a directory has subdirectories but also has files inside it,
+those files get spread between disks as directory path exists on several disks...
+
 </details>
 
 <details>
@@ -242,12 +262,15 @@ But it kinda depends on the type of data you have.
 Run through the [Preparation](#Preparation) chapter again,
 but only for the new disk.<br>
 
-* Partition it, label it, create folder for its mount point `/mnt/disk_X`
+* Partition it, label it, create folder for its mount point `/mnt/disk_X`,
+  make it immutable
 * Edit the fstab.
   * Add disk_X along the other disks so it mounts on boot.
   * Mergerfs uses a wild card `/mnt/disk_*`,
     so the new disk will be included in the pool automatically.
-* Run `sudo mount -a` or reboot.
+* add the disk to the override list `sudo systemctl edit mnt-pool.mount`
+* reboot the system for clean new mount of all the drives.
+  
 
 For snapraid, if the size of the new drive is smaller or equal
 to the current parity drive... just add it to the snapraid config
@@ -305,9 +328,9 @@ pros and cons, understand why people say *"raid is not a backup"*
   parity /mnt/parity/snapraid.parity
 
   # Data disks, the order matters!
-  disk disk_1 /mnt/disk_1
-  disk disk_2 /mnt/disk_2
-  disk disk_3 /mnt/disk_3
+  data disk_1 /mnt/disk_1
+  data disk_2 /mnt/disk_2
+  data disk_3 /mnt/disk_3
 
   # Content file with metadata for recovery
   content /var/lib/snapraid.content
@@ -328,182 +351,21 @@ pros and cons, understand why people say *"raid is not a backup"*
 ![ntfy](https://i.imgur.com/KZZmv7d.png)
 
 A script that runs daily that checks if disks are mounted, executes sync,
-scrub, and periodic smartctl disks healh checks and health tests and sends
+scrub, and periodic smartctl disks health checks and health tests and sends
 [ntfy](https://github.com/DoTheEvo/selfhosted-apps-docker/tree/master/gotify-ntfy-signal)
 push notifications.
 
+Of note is that if it detects 100 files missing since the last sync,
+it will pause sync for 7 days to allow for recovery if the vanished files
+were not intentional. Number of days and files are set in the configuration section.
+
+Check the script itself, the config section at the top for more details.
+
+* **Make sure** all the utilities used by the script are present<br>
+  `which snapraid smartctl curl flock`
 * create a file `/opt/snapraid-sync-and-maintenance.sh`<br>
 
-  <details>
-  <summary><h5>snapraid-sync-and-maintenance.sh</h5></summary>
-
-  ```bash
-  #!/bin/bash
-  # v0.2
-  set -euo pipefail   # strict mode for bash
-
-  # -------------------------------------------------------------
-  # Configuration
-  # -------------------------------------------------------------
-  NTFY_TOPIC="https://ntfy.example.com/NAS" 
-  MERGERFS_MOUNT="/mnt/pool"
-
-  # -------------------------------------------------------------
-  # Check dependencies
-  # -------------------------------------------------------------
-  for cmd in snapraid smartctl curl; do
-      command -v "$cmd" >/dev/null 2>&1 || {
-          echo "❌ Required command not found: $cmd"
-          exit 1
-      }
-  done
-  
-  # -------------------------------------------------------------
-  # A function that Sends ntfy notification and logs to journal
-  # -------------------------------------------------------------
-  notify() {
-      local msg="$1"
-      printf "%b" "$msg" | /usr/bin/curl -s -d @- "$NTFY_TOPIC" || true
-      echo -e "$msg" # To also log to systemd journal
-  }
-
-  # Preventing concurent runs with a lockfile
-  LOCKFILE="/run/snapraid_maintenance.lock"
-  exec 9>"$LOCKFILE" || exit 1
-  flock -n 9 || {
-      notify "❌ Another instance of SnapRAID maintenance script is already running."
-      exit 0
-  }
-
-  # -------------------------------------------------------------
-  echo "=== SnapRAID maintenance script started $(date +"%F %T") ==="
-  SCRIPT_FAILED=false # variable to check if send success notification or not
- 
-  # -------------------------------------------------------------
-  # Check if mergerfs mount point exists
-  # -------------------------------------------------------------
-  if ! mountpoint -q "$MERGERFS_MOUNT"; then
-      notify "❌ mergerfs mount $MERGERFS_MOUNT not accessible!"
-      exit 1
-  fi
-
-  # -------------------------------------------------------------
-  # Check if disks defined in SnapRAID config are mounted
-  # -------------------------------------------------------------
-  SNAPRAID_DATA_DISKS=$(grep '^disk' /etc/snapraid.conf | awk '{print $3}' || true)
-
-  if [[ -z "$SNAPRAID_DATA_DISKS" ]]; then
-      notify "❌ No disks found in SnapRAID config!"
-      exit 1
-  fi
-
-  for disk in $SNAPRAID_DATA_DISKS; do
-      if ! mountpoint -q "$disk"; then
-          notify "❌ SnapRAID disk not mounted: $disk!"
-          exit 1
-      fi
-  done
-
-  # -------------------------------------------------------------
-  # Do SnapRAID sync
-  # -------------------------------------------------------------
-  if ! sync_output=$(snapraid sync 2>&1); then
-      notify "❌ SnapRAID sync failed:\n$sync_output"
-      exit 1
-  fi
-
-  # -------------------------------------------------------------
-  # Do partial scrub, 15% of data once a month on the 1st
-  # -------------------------------------------------------------
-  if [[ $(date +%d) -eq 01 ]]; then
-      if ! scrub_output=$(snapraid scrub -p 15 -o 180 2>&1); then
-          notify "❌ SnapRAID scrub failed:\n$scrub_output"
-          SCRIPT_FAILED=true
-      fi
-  fi
-
-  # -------------------------------------------------------------
-  # SMART health check once a week on sunday
-  # -------------------------------------------------------------
-  if [[ $(date +%u) -eq 7 ]]; then
-      SMART_DISKS=$(smartctl --scan | awk '{print $1}')
-      for disk in $SMART_DISKS; do
-          echo "$(date +"%F %T") Starting SMART check $disk"
-          if ! smartctl -H "$disk" > /dev/null 2>&1; then
-              MODEL=$(smartctl -i "$disk" | grep "Device Model" | cut -d: -f2 | xargs)
-              notify "❌ SMART health check failed $disk ($MODEL)"
-              SCRIPT_FAILED=true
-          fi
-      done
-  fi
-
-  # -------------------------------------------------------------
-  # SMART short test once a month on 10th
-  # -------------------------------------------------------------
-  if [[ $(date +%d) -eq 10 ]]; then
-      SMART_DISKS=$(smartctl --scan | awk '{print $1}')
-      for disk in $SMART_DISKS; do
-          echo "$(date +"%F %T") Starting SMART short test $disk"
-          smartctl -t short "$disk" > /dev/null 2>&1 || true
-      done
-      notify "🔍 Monthly SMART short tests started"
-      
-      sleep 600 # waiting 10 minutes for tests to finish
-
-      ALL_PASSED=true
-      for disk in $SMART_DISKS; do
-          if ! smartctl -l selftest "$disk" | head -n 8 | grep -q "Completed without error"; then
-              MODEL=$(smartctl -i "$disk" | grep "Device Model" | cut -d: -f2 | xargs)
-              notify "❌ SMART short test failed: $disk ($MODEL)"
-              ALL_PASSED=false
-              SCRIPT_FAILED=true
-          fi
-      done
-
-      if $ALL_PASSED; then
-          notify "✅ All SMART short tests passed"
-      fi
-  fi
-
-  # -------------------------------------------------------------
-  # SMART long test once every 4 months - april | august | december | 19th
-  # -------------------------------------------------------------
-  if [[ $(date +%d) -eq 19 ]] && (( 10#$(date +%m) % 4 == 0 )); then
-      SMART_DISKS=$(smartctl --scan | awk '{print $1}')
-      for disk in $SMART_DISKS; do
-          echo "$(date +"%F %T") Starting SMART long test $disk"
-          smartctl -t long "$disk" > /dev/null 2>&1 || true
-      done
-      notify "🔍 Triannual SMART long tests started, results in 2 days"
-  fi
-
-  # Results check 2 days later
-  if [[ $(date +%d) -eq 21 ]] && (( 10#$(date +%m) % 4 == 0 )); then
-      SMART_DISKS=$(smartctl --scan | awk '{print $1}')
-      ALL_PASSED=true
-      for disk in $SMART_DISKS; do
-          if ! smartctl -l selftest "$disk" | head -n 8 | grep -q "Completed without error"; then
-              MODEL=$(smartctl -i "$disk" | grep "Device Model" | cut -d: -f2 | xargs)
-              notify "❌ SMART long test failed: $disk ($MODEL)"
-              ALL_PASSED=false
-              SCRIPT_FAILED=true
-          fi
-      done
-
-      if $ALL_PASSED; then
-          notify "✅ All SMART long tests passed"
-      fi
-  fi
-
-  # -------------------------------------------------------------
-  # Send success ntfy notification
-  # -------------------------------------------------------------
-  if ! $SCRIPT_FAILED; then
-      notify "✅ SnapRAID sync and maintenance completed successfully $(date +"%F %T")"
-  fi
-  ```
-
-  </details>
+* [snapraid-sync-and-maintenance.sh](./snapraid-sync-and-maintenance.sh)  
 
 * Make it executable `sudo chmod +x /opt/snapraid-sync-and-maintenance.sh`
 * create a systemd unit and a timer files.
@@ -530,9 +392,14 @@ push notifications.
   [Install]
   WantedBy=timers.target
   ```
-
 * enable the timer<br>
   `sudo systemctl enable --now snapraid-sync-and-maintenance.timer`
+
+Useful commands:
+
+* `systemctl list-timers`
+* `journalctl -u snapraid-sync-and-maintenance.service`
+
 
 <details>
 <summary><h3>SnapRAID recovery procedure</h3></summary>
@@ -542,11 +409,14 @@ push notifications.
 If one of the disks fails, **do not run** plain command `snapraid sync`
 or snapraid might think the files that are gone were deleted on purpose!
 It [should complain](https://i.imgur.com/RoIsw9H.png)
-and require `-E, --force-empty ` flag for sync to happen when an entire
+and require `-E, --force-empty` flag for sync to happen when an entire
 data disk that previously had files is now empty, but still...
 
 **Simulating a disk failure.**
 
+* before recovery/testing disable the scheduled sync service timer so
+  that it does not suddenly start in the middle<br>
+  `sudo systemctl disable --now snapraid-sync-and-maintenance.timer`
 * umount one of the disks `sudo umount /mnt/disk_2`
 * manually execute scheduled snapraid-sync-and-maintenance script<br>
   `sudo systemctl start snapraid-sync-and-maintenance.service`
@@ -559,15 +429,19 @@ data disk that previously had files is now empty, but still...
   * `sudo wipefs -a /dev/sdc`
   * `sudo parted /dev/sdc --script mklabel gpt`
   * `sudo parted /dev/sdc --script mkpart primary ext4 0% 100%`
-  * `sudo mkfs.ext4 /dev/sdc1 -L disk_2`
+  * `sudo mkfs.ext4 -m 0 /dev/sdc1 -L disk_2`
   * `sudo mount /dev/sdc1 /mnt/disk_2`
   * do `lsblk -f` and edit the fstab with the new uuid so it gets mounted on boot
+  * reload for fstab changes `sudo systemctl daemon-reload`
 * run **snapraid recovery** `sudo snapraid fix -d disk_2`
+* verify the recovered files `sudo snapraid -d disk_2 -a check`
 * afterwards check snapraid status and browse if stuff is really back in place
 * fix the ownership and permissions for files and directories
   * `sudo chown -R $USER:$USER /mnt/disk_2`
   * `sudo find /mnt/disk_2 -type d -exec chmod 755 {} \;`
   * `sudo find /mnt/disk_2 -type f -exec chmod 664 {} \;`
+* re-enable the scheduled sync service timer that we stopped<br>
+  `sudo systemctl enable --now snapraid-sync-and-maintenance.timer`
 * done
 
 Test if stuff in shares is as it should be.
@@ -578,6 +452,8 @@ Test if stuff in shares is as it should be.
 <summary><h1>Network File Sharing - Samba and NFS</h1></summary>
 
 ![samba-nfs](https://i.imgur.com/DzpdluV.jpeg)
+
+[Official docs on remote filesystems](https://trapexit.github.io/mergerfs/latest/remote_filesystems/)
 
 * **Samba** - Well supported by all systems - windows, linux, android, macos,...<br>
   also called by the protocol name - SMB or CIFS
@@ -681,8 +557,12 @@ Windows has some support, but samba is more reliable for regular use.<br>
 With v3 the access control to shares is only **IP based**,
 allowing in specific IPs, or entire networks.
 
+
+* edit fstab and add to mergerfs line: `never-forget-nodes=true,inodecalc=path-hash,`
+  as mergerfs docs recommend. Reboot.<br>
 * install nfs<br>
   on arch it's `nfs-utils`
+  * reboot if you did system updates or what not 
 * edit `/etc/nfs.conf` and enable nfs version 3<br>
   ```
   [nfsd]
@@ -715,8 +595,15 @@ allowing in specific IPs, or entire networks.
     `sudo chown -R $USER:$USER /mnt/pool`
   * command `id` tells uid/gid of that user of yours.<br>
     if the client side user has the same uid/gid stuff will just work
-  * if more separate users on the client side, then create those users
-    as local on the server with correct uid/gid and permissions in to the share
+  
+ For more users from one machine the easiest way is to use `all_squash` 
+ which makes the server treat every request as one user, so uids, groups, umask,...
+ don't matter.
+ * `/mnt/pool 10.0.19.0/24(rw,all_squash,anonuid=1000,anongid=1000,fsid=1)`
+
+ **Quirk:** Double Commander tries to copy ownership and complains.
+Untick "copy ownership" in its copy dialog.
+
 
 #### Permanent NFS mount at boot
 
@@ -747,207 +634,47 @@ Most distros don't force it, but the firmware preset of the disks might.
 
 * command showing the spindown state of every drive:<br>
   `for d in /dev/sd[a-z]; do echo -n "$d: "; sudo hdparm -C "$d" | grep state; done`
-* See disks activity:<br>
-  `sudo iotop -ao`<br>
-  `sudo blktrace -d /dev/sdd -o - | blkparse -i -`
 
-If you want to **take control** [hdparm](https://linux.die.net/man/8/hdparm)
-can change power saving and idle time.
-
-* `sudo hdparm -B ...` -  controls APM power saving in drives firmware
-* `sudo hdparm -S ...` - controls idle standby timer in drives firmware
-
-The execution does not survive reboot so systemd service is used to
-apply prefered behaviour on boot.
+[Hdparm](https://linux.die.net/man/8/hdparm) can change power saving and
+idle time, but from my testing it was not reliable, maybe HBA issue...
+[Previous versions](https://github.com/DoTheEvo/NAS-MergerFS-SnapRAID/tree/634afd9ebc273a9cf613cc34974c4318019d0b26)
+of this guide used it to set hdparm -B and hdparm -S,
+but now rather a dedicated utility and a systemd service are used for spindown
+on idle. Though could also be just a short script...
 
 ### Control spindown 
 
-`/etc/systemd/system/hdds-spindown-enabled.service`
-```bash
-[Unit]
-Description=Enable spindown for all HDDs after 2 hours idle
-After=local-fs.target systemd-udev-settle.service
-
-[Service]
-Type=oneshot
-ExecStart=/bin/sh -c 'for d in /sys/block/sd*; do [ -f "$d/queue/rotational" ] && [ "$(cat $d/queue/rotational)" -eq 1 ] && [ -b "/dev/$(basename $d)" ] && /usr/bin/hdparm -S 244 -B 127 /dev/$(basename $d) 2>/dev/null || true; done'
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable the service<br>
-`sudo systemctl enable --now hdds-spindown-enabled.service`
-
-The 2 hours is set by `hdparm -S 244`,
-hdparm uses bit weird [time system](https://linux.die.net/man/8/hdparm).
-
-  * 1 - 240 are multipliers of 5 seconds, so 60=300s=5m, 180=900s=15m,...
-  * 241 - 251 are multipliers of 30 minutes, so 241=30m, 242=60m, 243=90m,...
-
-As for the `hdparm -B 127` - the APM range is 1 - 254.
-Lower the number more aggresive power savings.
-The 127 value is a moderate balanced level that should not override the timer.
-
-### Prevent spindown 
-
-In a case where you want to prevent spindown.
-
-`/etc/systemd/system/hdds-spindown-prevent.service`
-```bash
-[Unit]
-Description=Prevent spindown for all HDDs
-After=local-fs.target systemd-udev-settle.service
-
-[Service]
-Type=oneshot
-ExecStart=/bin/sh -c 'for d in /sys/block/sd*; do [ -f "$d/queue/rotational" ] && [ "$(cat $d/queue/rotational)" -eq 1 ] && [ -b "/dev/$(basename $d)" ] && /usr/bin/hdparm -S 0 -B 255 /dev/$(basename $d) 2>/dev/null || true; done'
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable the service<br>
-`sudo systemctl enable --now hdds-spindown-prevent.service`
+* install [hd-idle-go](https://github.com/adelolmo/hd-idle)<br>
+  Arch has it on AUR
+* edit `/etc/default/hd-idle`, 7200 is 2 hours idle before spindown
+  ```bash
+  START_HD_IDLE=true
+  HD_IDLE_OPTS="-c ata -i 7200 -a sda -i 0 -l /var/log/hd-idle.log"
+  # -c ata        send ATA standby - works behind the HBA
+  # -i 7200       spin down any disk after 7200 seconds idle
+  # -a sda -i 0   sets exception for the OS drive sda
+  # -l /var/log/hd-idle.log logging in to a file
+  ```
+* Enable the service<br>
+  `sudo systemctl enable --now hd-idle.service`
+* check the service `systemctl status hd-idle.service`<br>
 
 ---
 
 Be aware, freshly formated ext4 disks finish their initialization
 in the background. Kernel runs `ext4lazyinit` process that zeros inodes
 and disks can be heard chirping and doing something even when there should be
-no activity. Though also disks firmware might be doing stuff on its own occasionally.
+no activity. Also disks firmware might be doing stuff on its own occasionally.
 
 ### Monitoring spindowns and spinups
 
-To have a degree of certainty that disks are not spinning up and down
-400 times a day, accelerating their degradation.
+hd-idle has its own log file `/var/log/hd-idle.log`<br>
+to get nice per day total spinups theres a command:
+```
+sudo awk '{gsub(",",""); n[$2" "$6]++; s[$2" "$6]+=$10}
+  END{for(k in n) printf "%s spinups=%d standby_h=%.1f\n", k, n[k], s[k]/3600}' /var/log/hd-idle.log | sort
+```
 
-* Create the log script in `/opt/disks-spin-logger.sh`
-
-  <details>
-  <summary><h5>disks-spin-logger.sh</h5></summary>
-
-  ```bash
-  #!/bin/bash
-  LOGFILE="/var/log/disks-spin.log"
-  STATEFILE="/var/lib/disks-spin.state"
-  SUMMARY="/var/log/disks-spin-summary.log"
-  DATE=$(date +"%Y-%m-%d %H:%M:%S")
-  DAY=$(date +"%Y-%m-%d")
-
-  mkdir -p /var/lib
-
-  for dev in /dev/sd[a-z]; do
-      CURR_STATE=$(hdparm -C "$dev" 2>/dev/null | awk '/drive state/ {print $NF}')
-      [[ -z "$CURR_STATE" ]] && continue  # skip if no result
-
-      PREV_STATE=$(awk -v d="$dev" '$1==d {print $2}' "$STATEFILE" 2>/dev/null)
-
-      if [[ "$CURR_STATE" != "$PREV_STATE" ]]; then
-          echo "$DATE $dev $CURR_STATE" >> "$LOGFILE"
-
-          # count spinups / spindowns
-          case "$CURR_STATE" in
-              active*|idle*)  # matches "active", "active/idle", "idle"
-                  EVENT="SPINUP"
-                  ;;
-              standby)
-                  EVENT="SPINDOWN"
-                  ;;
-              *)
-                  EVENT=""
-                  ;;
-          esac
-
-          if [[ -n "$EVENT" ]]; then
-              # Update summary: device + day + counters
-              awk -v dev="$dev" -v day="$DAY" -v event="$EVENT" '
-                  BEGIN {found=0}
-                  {
-                      if ($1==day && $2==dev) {
-                          if (event=="SPINUP")   $3++
-                          if (event=="SPINDOWN") $4++
-                          found=1
-                      }
-                      print
-                  }
-                  END {
-                      if (!found) {
-                          up=(event=="SPINUP")?1:0
-                          down=(event=="SPINDOWN")?1:0
-                          print day, dev, up, down
-                      }
-                  }
-              ' "$SUMMARY" 2>/dev/null > "$SUMMARY.tmp"
-              mv "$SUMMARY.tmp" "$SUMMARY"
-
-              if ! grep -q "^DATE" "$SUMMARY"; then
-                  sed -i '1iDATE DEVICE SPINUPS SPINDOWNS' "$SUMMARY"
-              fi
-
-          fi
-
-          # update state file
-          grep -v "^$dev " "$STATEFILE" 2>/dev/null > "$STATEFILE.tmp"
-          echo "$dev $CURR_STATE" >> "$STATEFILE.tmp"
-          mv "$STATEFILE.tmp" "$STATEFILE"
-      fi
-  done
-  ```
-
-* Make the script executable: `sudo chmod +x /opt/disks-spin-logger.sh`
-* create a systemd unit files
-
-  `/etc/systemd/system/disks-spin-logger.service`
-  ```bash
-  [Unit]
-  Description=Log disks spin state
-
-  [Service]
-  Type=oneshot
-  ExecStart=/opt/disks-spin-logger.sh
-  ```
-
-  `/etc/systemd/system/disks-spin-logger.timer`
-  ```bash
-  [Unit]
-  Description=Run disks spin logger periodically
-
-  [Timer]
-  OnBootSec=1min
-  OnUnitActiveSec=5min
-  AccuracySec=10s
-  Persistent=true
-
-  [Install]
-  WantedBy=timers.target
-  ```
-
-* enable the timer<br>
-  `sudo systemctl enable --now disks-spin-logger.timer`
-
-The log files will be in `/var/log/`
-
-  * `disks-spin.log` - state of every disk at the check interval.
-  * `disks-spin-summary.log` - total number of spin downs and ups per day
-
-#### logrotate
-
-To prevent growth of the log files.
-
-* install `logrotate`
-* create a config file<br>
-  `/etc/logrotate.d/disks-spin`
-  ```bash
-  /var/log/disks-spin*.log {
-      size 20M
-      rotate 1
-      missingok
-      notifempty
-      create
-  }
-  ```
-Can do dry run to see what it would do `sudo logrotate -d /etc/logrotate.conf`
 </details>
 
 ---
@@ -963,7 +690,7 @@ Can do dry run to see what it would do `sudo logrotate -d /etc/logrotate.conf`
 Should be the very first thing you decide on.<br>
 How big or small, how expensive, how many 3.5"/2.5" disks positions?
 What motherboard and PSU will fit in it?<br>
-My pick - mATX case from aliexpres - [Sagittarius](https://youtu.be/fjqKEmNot_M)
+My pick - mATX case from aliexpress - [Sagittarius](https://youtu.be/fjqKEmNot_M)
   
   * was 150€ with shipping
   * I like the idea of a smaller case, but not too small as ITX motherboards are expensive
@@ -1105,6 +832,7 @@ CPU reach higher states of power saving. X710 has good reputation on that,
 but then it also has reputation that it is very VERY picky about cables and transceivers...
 Some discussion [here,](https://forums.servethehome.com/index.php?threads/sfp-cards-with-aspm-support.36817/)
 some guide [here.](https://www.reddit.com/r/homelab/comments/1jddpus/mellanox_nic_firmwareconfiguration_guide/)
+
 </details>
 
 ---
